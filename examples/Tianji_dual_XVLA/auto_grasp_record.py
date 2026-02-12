@@ -45,6 +45,7 @@ from lerobot_camera_ros2 import ROS2CameraConfig
 FPS = 30
 # 最长等待时间（秒），以防未到达目标位姿也不会无限等待
 MAX_STAGE_DURATION = 2.0
+GRASP_STAGE_DURATION = 3.0   # 抓取阶段固定等待时间（秒），给夹爪足够时间完成闭合动作（考虑位置偏置）
 # 判定"到达目标"的容差（根据实际硬件精度调整）
 POSE_TOL_POS = 0.025     # 米 (20mm，基于实际误差10-40mm设定)
 POSE_TOL_ORI = 0.08        # 弧度 (~4.6°)
@@ -60,13 +61,13 @@ LEFT_WRIST_CAMERA_NAME = "left_wrist"
 LEFT_WRIST_CAMERA_TOPIC = "/left_wrist_camera/rgb"
 RIGHT_WRIST_CAMERA_NAME = "right_wrist"
 RIGHT_WRIST_CAMERA_TOPIC = "/right_wrist_camera/rgb"
-OBJECT_TF_TOPIC = "/isaac/tf"
+OBJECT_TF_TOPIC = "/isaac/medicinetf"
 TARGET_FRAME_ID = "yaohe"
 USE_OBJECT_ORIENTATION = True
-APPROACH_CLEARANCE = 0.12   # Approach 高度：目标上方 120mm
-APPROACH_OFFSET_X = 0.12    # Lift 阶段 X 偏移
+APPROACH_CLEARANCE = 0.1   # Approach 高度：目标上方 100mm
+APPROACH_OFFSET_X = 0.06    # Lift 阶段 X 偏移
 APPROACH_OFFSET_Y = 0.12    # Lift 阶段 Y 偏移
-GRASP_CLEARANCE = -0.03     # Descend 高度：目标上方 5mm（改为正值，避免负Z）
+GRASP_CLEARANCE = -0.01      
 GRIPPER_OPEN = 1.0
 GRIPPER_CLOSED = 0.0
 
@@ -80,8 +81,8 @@ HANDOVER_ORIENTATION_QZ = 0.4923023574960081
 HANDOVER_ORIENTATION_QW = -0.4861920099242813
 
 # 释放位置配置 (完整的抓取-移动-释放任务)
-LEFT_RELEASE_POSITION_X = 0.4260101318359375
-LEFT_RELEASE_POSITION_Y = 0.2967540919780731
+LEFT_RELEASE_POSITION_X = 0.4560101318359375
+LEFT_RELEASE_POSITION_Y = 0.3267540919780731
 LEFT_RELEASE_POSITION_Z = 0.17857743925383547
 LIFT_HEIGHT = 0.20          # 抬起高度（相对于抓取位置）
 TRANSPORT_HEIGHT = 0.4     # 移动时的安全高度
@@ -332,7 +333,7 @@ def build_dual_robot_configs() -> tuple[ROS2RobotConfig, ROS2RobotConfig]:
         gripper_joint_name="right_gripper_joint",
         gripper_min_position=0.0,
         gripper_max_position=1.0,
-        gripper_command_topic="right_gripper_joint/position_command",
+        gripper_command_topic="/right_gripper_joint/position_command",
     )
 
     # Left-arm interface
@@ -356,7 +357,7 @@ def build_dual_robot_configs() -> tuple[ROS2RobotConfig, ROS2RobotConfig]:
         gripper_joint_name="left_gripper_joint",
         gripper_min_position=0.0,
         gripper_max_position=1.0,
-        gripper_command_topic="left_gripper_joint/position_command",
+        gripper_command_topic="/left_gripper_joint/position_command",
     )
 
     right_cfg = ROS2RobotConfig(id="ros2_right_arm", cameras=camera_cfg, ros2_interface=right_iface)
@@ -466,6 +467,31 @@ def make_grasp_orientation_from_object(obj_pose: Pose) -> tuple[float, float, fl
 def action_from_observation(obs: dict[str, float], gripper: float) -> dict[str, float]:
     pose = pose_from_observation(obs)
     return action_from_pose(pose, gripper)
+
+
+def send_action_with_actor_gripper(robot: ROS2Robot, actor: str, action: dict[str, float]) -> None:
+    """Send pose through LeRobot API, and route gripper command by actor side."""
+    pose_only_action = {k: v for k, v in action.items() if k != "gripper.position"}
+    robot.send_action(pose_only_action)
+
+    if not robot.config.ros2_interface.gripper_enabled:
+        return
+
+    if "gripper.position" not in action:
+        return
+
+    gripper_position = float(action["gripper.position"])
+    iface = robot.ros2_interface
+
+    if actor == "right":
+        # Prefer right gripper publisher when available (dual-arm topic layout).
+        if getattr(iface, "right_gripper_handler", None) is not None:
+            iface.send_right_gripper_command(gripper_position)
+        else:
+            # Fallback for setups where right side is configured as the primary gripper.
+            iface.send_gripper_command(gripper_position)
+    else:
+        iface.send_gripper_command(gripper_position)
 
 
 def pose_error(
@@ -875,7 +901,7 @@ def main() -> None:
 
             # Right-arm approach/descend/grasp poses (use object pose from TF)
             approach_pose_r = Pose()
-            approach_pose_r.position.x = target_pose.position.x
+            approach_pose_r.position.x = target_pose.position.x + APPROACH_OFFSET_X
             approach_pose_r.position.y = target_pose.position.y
             approach_pose_r.position.z = target_pose.position.z + APPROACH_CLEARANCE
             approach_pose_r.orientation = target_pose.orientation
@@ -904,35 +930,50 @@ def main() -> None:
 
             # Left arm pick/handover approach (above the handover position)
             handover_approach_l = Pose()
-            handover_approach_l.position.x = handover_pose_r.position.x
-            handover_approach_l.position.y = handover_pose_r.position.y
-            handover_approach_l.position.z = handover_pose_r.position.z + APPROACH_CLEARANCE
-            handover_approach_l.orientation = handover_pose_r.orientation
+            handover_approach_l.position.x = HANDOVER_POSITION_X
+            handover_approach_l.position.y = -HANDOVER_POSITION_Y
+            handover_approach_l.position.z = HANDOVER_POSITION_Z + APPROACH_CLEARANCE
+            handover_approach_l.orientation.x = HANDOVER_ORIENTATION_QX
+            handover_approach_l.orientation.y = -HANDOVER_ORIENTATION_QY
+            handover_approach_l.orientation.z = HANDOVER_ORIENTATION_QZ
+            handover_approach_l.orientation.w = -HANDOVER_ORIENTATION_QW
 
             handover_descend_l = Pose()
-            handover_descend_l.position.x = handover_pose_r.position.x
-            handover_descend_l.position.y = handover_pose_r.position.y
-            handover_descend_l.position.z = handover_pose_r.position.z + GRASP_CLEARANCE
-            handover_descend_l.orientation = handover_pose_r.orientation
+            handover_descend_l.position.x = HANDOVER_POSITION_X
+            handover_descend_l.position.y = -HANDOVER_POSITION_Y + GRASP_CLEARANCE
+            handover_descend_l.position.z = HANDOVER_POSITION_Z + APPROACH_CLEARANCE
+            handover_descend_l.orientation.x = HANDOVER_ORIENTATION_QX
+            handover_descend_l.orientation.y = -HANDOVER_ORIENTATION_QY
+            handover_descend_l.orientation.z = HANDOVER_ORIENTATION_QZ
+            handover_descend_l.orientation.w = -HANDOVER_ORIENTATION_QW
 
             # Left arm final place poses
             place_approach_l = Pose()
             place_approach_l.position.x = LEFT_RELEASE_POSITION_X
             place_approach_l.position.y = LEFT_RELEASE_POSITION_Y
             place_approach_l.position.z = LEFT_RELEASE_POSITION_Z + APPROACH_CLEARANCE
-            place_approach_l.orientation = handover_pose_r.orientation
+            place_approach_l.orientation.x = HANDOVER_ORIENTATION_QX
+            place_approach_l.orientation.y = -HANDOVER_ORIENTATION_QY
+            place_approach_l.orientation.z = HANDOVER_ORIENTATION_QZ
+            place_approach_l.orientation.w = -HANDOVER_ORIENTATION_QW
 
             place_descend_l = Pose()
             place_descend_l.position.x = LEFT_RELEASE_POSITION_X
             place_descend_l.position.y = LEFT_RELEASE_POSITION_Y
             place_descend_l.position.z = LEFT_RELEASE_POSITION_Z
-            place_descend_l.orientation = handover_pose_r.orientation
+            place_descend_l.orientation.x = HANDOVER_ORIENTATION_QX
+            place_descend_l.orientation.y = -HANDOVER_ORIENTATION_QY
+            place_descend_l.orientation.z = HANDOVER_ORIENTATION_QZ
+            place_descend_l.orientation.w = -HANDOVER_ORIENTATION_QW
 
             place_retract_l = Pose()
             place_retract_l.position.x = LEFT_RELEASE_POSITION_X
             place_retract_l.position.y = LEFT_RELEASE_POSITION_Y
             place_retract_l.position.z = LEFT_RELEASE_POSITION_Z + RETRACT_HEIGHT
-            place_retract_l.orientation = handover_pose_r.orientation
+            place_retract_l.orientation.x = HANDOVER_ORIENTATION_QX
+            place_retract_l.orientation.y = -HANDOVER_ORIENTATION_QY
+            place_retract_l.orientation.z = HANDOVER_ORIENTATION_QZ
+            place_retract_l.orientation.w = -HANDOVER_ORIENTATION_QW
 
             # Build a coordinated sequence: (label, actor, action)
             sequence = [
@@ -968,22 +1009,125 @@ def main() -> None:
                 print(f"[Step] {step_name} -> {actor}")
                 # Choose which robot to act on
                 actor_robot = robot_right if actor == "right" else robot_left
+                is_grasp_step = step_name in {"R-Grasp", "L-GraspFromR"}
+                stage_timeout = GRASP_STAGE_DURATION if is_grasp_step else MAX_STAGE_DURATION
+                
+                # 对于抓取阶段，直接等待固定时间，不检查位姿（因为设置了位置偏置）
+                if is_grasp_step:
+                    print(f"[Grasp] Sending gripper close command and waiting {GRASP_STAGE_DURATION:.1f}s...")
+                    send_action_with_actor_gripper(actor_robot, actor, action)
+                    cmd_gripper = action.get("gripper.position", 0.0)
+                    pending_keypoint = {"command_index": command_counter}
+                    command_counter += 1
+                    start = time.time()
+                    
+                    # 等待固定时间，同时记录数据
+                    while (time.time() - start) < GRASP_STAGE_DURATION:
+                        obs_act = actor_robot.get_observation()
+                        obs_other = robot_left.get_observation() if actor == "right" else robot_right.get_observation()
+                        
+                        # Build combined frame by merging both robots' observations
+                        frame_r, ee_pose_r, gripper_r = extract_observation_frame(robot_right, robot_right.get_observation())
+                        frame_l, ee_pose_l, gripper_l = extract_observation_frame(robot_left, robot_left.get_observation())
+                        
+                        frame_idx = recorded_count
+                        
+                        if ENABLE_KEYPOINT_PCD and pending_keypoint is not None:
+                            depth_raw = depth_listener.get_latest_depth()
+                            if depth_raw is None:
+                                depth_key = f"{CAMERA_NAME}.depth"
+                                if depth_key in obs_act:
+                                    depth_raw = obs_act[depth_key].astype(np.float32)
+                            
+                            rgb_raw = None
+                            for cam_name in actor_robot.config.cameras.keys():
+                                rgb_key = f"{cam_name}.rgb"
+                                if rgb_key in obs_act:
+                                    rgb_raw = obs_act[rgb_key].astype(np.uint8)
+                                elif cam_name in obs_act:
+                                    rgb_raw = obs_act[cam_name].astype(np.uint8)
+                                if rgb_raw is not None:
+                                    break
+                            
+                            save_pointcloud_frame(
+                                raw_root,
+                                episode_index,
+                                pcd_save_idx,
+                                depth_raw,
+                                intrinsics,
+                                rgb_image=rgb_raw,
+                                pointcloud_key=f"observation.points.{CAMERA_NAME}_pcd",
+                            )
+                            pcd_save_idx += 1
+                            pending_keypoint = None
+                        
+                        # Save frame data
+                        ee_pose_arr_r = np.array([
+                            ee_pose_r["x"], ee_pose_r["y"], ee_pose_r["z"], ee_pose_r["qx"], ee_pose_r["qy"], ee_pose_r["qz"], ee_pose_r["qw"]
+                        ], dtype=np.float32)
+                        ee_pose_arr_l = np.array([
+                            ee_pose_l["x"], ee_pose_l["y"], ee_pose_l["z"], ee_pose_l["qx"], ee_pose_l["qy"], ee_pose_l["qz"], ee_pose_l["qw"]
+                        ], dtype=np.float32)
+                        
+                        frame_file = frames_dir / f"frame_{frame_idx:06d}.npz"
+                        np.savez_compressed(
+                            frame_file,
+                            observation_state_right=frame_r["observation.state"],
+                            ee_pose_right=ee_pose_arr_r,
+                            gripper_right=np.array([gripper_r], dtype=np.float32),
+                            observation_state_left=frame_l["observation.state"],
+                            ee_pose_left=ee_pose_arr_l,
+                            gripper_left=np.array([gripper_l], dtype=np.float32),
+                            cmd_gripper=np.array([cmd_gripper], dtype=np.float32),
+                            timestamp=np.array([time.time()], dtype=np.float64),
+                        )
+                        
+                        # Save RGB images
+                        image_records = {}
+                        for cam_name in actor_robot.config.cameras.keys():
+                            img = None
+                            if f"{cam_name}.rgb" in frame_r:
+                                img = frame_r.get(f"observation.images.{cam_name}_rgb") or frame_r.get(f"observation.images.{cam_name}")
+                            if img is None and f"{cam_name}.rgb" in frame_l:
+                                img = frame_l.get(f"observation.images.{cam_name}_rgb") or frame_l.get(f"observation.images.{cam_name}")
+                            if isinstance(img, np.ndarray):
+                                cam_dir = images_dir / cam_name
+                                cam_dir.mkdir(parents=True, exist_ok=True)
+                                img_path = cam_dir / f"frame_{frame_idx:06d}.npy"
+                                np.save(img_path, img)
+                                image_records[cam_name] = str(Path("images") / cam_name / f"frame_{frame_idx:06d}.npy")
+                        
+                        frame_meta = {
+                            "frame_index": frame_idx,
+                            "state_path": str(Path("frames") / f"frame_{frame_idx:06d}.npz"),
+                            "images": image_records,
+                        }
+                        frame_meta_file.write(json.dumps(frame_meta, ensure_ascii=False) + "\n")
+                        recorded_count += 1
+                        
+                        time.sleep(max(0.0, (1.0 / FPS)))
+                    
+                    print(f"[Grasp] Completed {GRASP_STAGE_DURATION:.1f}s wait, proceeding to next step.")
+                    continue
+                
+                # 非抓取阶段的正常流程
                 # 在右臂 approach 和 descend 阶段，确保夹爪在发送action时就张开
                 if actor == "right" and (step_name.startswith("R-Approach") or step_name.startswith("R-Descend")):
                     action = dict(action)
                     action["gripper.position"] = GRIPPER_OPEN
-                actor_robot.send_action(action)
+                send_action_with_actor_gripper(actor_robot, actor, action)
                 cmd_gripper = action.get("gripper.position", 0.0)
                 pending_keypoint = {"command_index": command_counter}
                 command_counter += 1
                 start = time.time()
                 reached_streak = 0
+                
                 while True:
                     # 在右臂 approach 和 descend 阶段，持续保持夹爪张开
                     if actor == "right" and (step_name.startswith("R-Approach") or step_name.startswith("R-Descend")):
                         hold_action = dict(action)
                         hold_action["gripper.position"] = GRIPPER_OPEN
-                        actor_robot.send_action(hold_action)
+                        send_action_with_actor_gripper(actor_robot, actor, hold_action)
 
                     obs_act = actor_robot.get_observation()
                     # Also fetch the other robot's observation for saving combined frame
@@ -1081,7 +1225,7 @@ def main() -> None:
                     if reached_streak >= 3:
                         break
 
-                    if (time.time() - start) > MAX_STAGE_DURATION:
+                    if (time.time() - start) > stage_timeout:
                         print(f"[WARN] Stage '{step_name}' timeout (pos_err={pos_err:.4f}, ori_err={ori_err:.3f}, grip_err={grip_err:.3f})")
                         break
 
@@ -1105,7 +1249,7 @@ def main() -> None:
                     print("Opening right gripper before returning to initial pose...")
                     curr_r = robot_right.get_observation()
                     open_r = action_from_observation(curr_r, GRIPPER_OPEN)
-                    robot_right.send_action(open_r)
+                    send_action_with_actor_gripper(robot_right, "right", open_r)
                     time.sleep(RETURN_PAUSE)
             except Exception:
                 pass
@@ -1114,18 +1258,18 @@ def main() -> None:
                     print("Opening left gripper before returning to initial pose...")
                     curr_l = robot_left.get_observation()
                     open_l = action_from_observation(curr_l, GRIPPER_OPEN)
-                    robot_left.send_action(open_l)
+                    send_action_with_actor_gripper(robot_left, "left", open_l)
                     time.sleep(RETURN_PAUSE)
             except Exception:
                 pass
 
             print("Returning both arms to initial poses...")
             try:
-                robot_right.send_action(initial_action_right_open)
+                send_action_with_actor_gripper(robot_right, "right", initial_action_right_open)
             except Exception:
                 pass
             try:
-                robot_left.send_action(initial_action_left_open)
+                send_action_with_actor_gripper(robot_left, "left", initial_action_left_open)
             except Exception:
                 pass
             time.sleep(RETURN_PAUSE)
@@ -1134,14 +1278,14 @@ def main() -> None:
             try:
                 if robot_right.config.ros2_interface.gripper_enabled:
                     print("Closing right gripper after return...")
-                    robot_right.send_action(initial_action_right_closed)
+                    send_action_with_actor_gripper(robot_right, "right", initial_action_right_closed)
                     time.sleep(RETURN_PAUSE)
             except Exception:
                 pass
             try:
                 if robot_left.config.ros2_interface.gripper_enabled:
                     print("Closing left gripper after return...")
-                    robot_left.send_action(initial_action_left_closed)
+                    send_action_with_actor_gripper(robot_left, "left", initial_action_left_closed)
                     time.sleep(RETURN_PAUSE)
             except Exception:
                 pass
